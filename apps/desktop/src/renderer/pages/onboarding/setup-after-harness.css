@@ -309,9 +309,6 @@ html:has(.onboarding .setup-progress)::after {
   border: 0;
 }
 
-dialog.settings-form-dialog.setup-custom-model-dialog {
-  width: min(360px, calc(100vw - 32px));
-}
 .setup-custom-model-dialog .model-settings-list {
   gap: 0;
   margin-top: 0;

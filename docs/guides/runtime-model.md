@@ -24,7 +24,7 @@ In chat, type `@` to browse conversations from a reference source. If the Codex 
 
 ## Add a custom model
 
-Open model settings and choose **Add model**. Enter the provider’s base URL, protocol, and exact model identifier. Use the credentials issued for that provider if required. Give the entry a recognizable display name. In the example below the display name is **Release assistant** and the model identifier is **release-assistant**. The example domain is illustrative.
+Open model settings and choose **Add model**. Pick a provider or **Custom compatible service**. With a provider preset, verify your API key to load its available models—for OpenAI, you can select one model or import multiple GPT models at once, reusing an existing saved OpenAI key when available. For a custom compatible service, verify the endpoint to browse its model list or select **Enter model ID manually** to fill in the base URL, protocol, exact model identifier, and display name directly. In the example below the display name is **Release assistant** and the model identifier is **release-assistant**. The example domain is illustrative.
 
 ![Custom models shows Release assistant, its model ID, Chat Completions protocol and a sample provider address.](../assets/model/example.png)
 

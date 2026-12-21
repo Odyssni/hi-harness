@@ -76,3 +76,25 @@ test('the output token limit field explains the Responses limit and disables it 
   assert.match(english, /cannot honor/);
   assert.match(english, /disabled=""/);
 });
+
+test('custom model setup helpers filter provider presets by protocol and map discovery errors', async () => {
+  const setup = await import('./custom-model-setup.js');
+  assert.deepEqual(
+    setup.presetsForProtocols(['responses']).map((preset) => preset.name),
+    ['OpenAI', 'xAI'],
+  );
+  assert.deepEqual(
+    setup.presetsForProtocols(['responses', 'chat-completions']).map((preset) => preset.name),
+    ['OpenAI', 'xAI', 'DeepSeek', 'SiliconFlow'],
+  );
+
+  initializeLanguageFor('en');
+  assert.match(setup.modelDiscoveryError(new Error('forbidden')), /permission to list models/);
+  assert.match(
+    setup.modelDiscoveryError(new Error('unavailable')),
+    /Could not load the model list/,
+  );
+  initializeLanguageFor('zh-CN');
+  assert.match(setup.modelDiscoveryError(new Error('invalid_request')), /检查 API Key/);
+  assert.match(setup.modelDiscoveryError(new Error('unavailable')), /模型列表加载失败/);
+});
