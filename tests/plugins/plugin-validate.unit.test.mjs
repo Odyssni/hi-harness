@@ -260,3 +260,73 @@ test('channel validation supports named exports and CommonJS and checks channel 
   await save();
   await assert.rejects(validatePluginPackage(root), /channel permissions/);
 });
+
+test('static manifest inspection unwraps immutable SDK helper bindings and defers reassigned or local wrappers', async (t) => {
+  const { root, pkg, entry, save, write } = await fixture(t);
+  delete pkg.hhPlugin.ui;
+  pkg.files = ['index.js'];
+  pkg.dependencies = {
+    '@hi-harness/plugin-sdk': '^0.1.1',
+    'sdk-alias': 'npm:@hi-harness/plugin-sdk@^0.1.1',
+  };
+  await save();
+  const body = entry
+    .replace(/^export default\s*/, '')
+    .trim()
+    .replace(/;$/, '');
+
+  for (const source of [
+    `import * as sdk from '@hi-harness/plugin-sdk'; export default sdk.defineExtension(${body});`,
+    `import * as sdk from 'sdk-alias'; export default sdk['defineExtension'](${body});`,
+    `import { defineExtension as ext } from 'sdk-alias'; export default ext(${body});`,
+    `import { defineExtension } from '@hi-harness/plugin-sdk'; const alias = defineExtension; const second = alias; export default second(${body});`,
+    `import * as sdk from '@hi-harness/plugin-sdk'; const ns = sdk; const { defineExtension: ext } = ns; export default ext(${body});`,
+    `const { defineExtension: ext } = sdk; export default ext(${body}); import * as sdk from '@hi-harness/plugin-sdk';`,
+  ]) {
+    await write('index.js', source);
+    const verified = await validatePluginPackage(root);
+    assert.equal(verified.pluginId, 'test-clock');
+    assert.deepEqual(verified.warnings, []);
+    await write('index.js', source.replace('http:register', 'secrets:manage'));
+    await assert.rejects(validatePluginPackage(root), /permissions do not match/);
+  }
+
+  const invalidBody =
+    "{manifest:{id:'INVALID',kind:'channel',version:'9.9.9',contractVersion:9,implementation:'implemented'},create(){}}";
+  for (const dynamicSource of [
+    `import { defineExtension } from '@hi-harness/plugin-sdk'; let ext = defineExtension; ext = (x) => x; export default ext(${invalidBody});`,
+    `import { defineExtension } from '@hi-harness/plugin-sdk'; let ext = defineExtension; [ext] = [(x) => x]; export default ext(${invalidBody});`,
+    `import * as sdk from '@hi-harness/plugin-sdk'; sdk.defineExtension = (x) => x; export default sdk.defineExtension(${invalidBody});`,
+    `import * as sdk from '@hi-harness/plugin-sdk'; Object.assign(sdk, { defineExtension: (x) => x }); export default sdk.defineExtension(${invalidBody});`,
+    `const [defineExtension] = [(x) => x]; export default defineExtension(${invalidBody});`,
+    `import * as sdk from '@hi-harness/plugin-sdk'; const { defineExtension = (x) => x } = sdk; export default defineExtension(${invalidBody});`,
+    `function defineExtension(x) { return x; } export default defineExtension(${invalidBody});`,
+    `import { defineExtension } from '@hi-harness/plugin-sdk'; let plugin = defineExtension(${body}); plugin = ((x) => x)(${invalidBody}); export default plugin;`,
+  ]) {
+    await write('index.js', dynamicSource);
+    const deferred = await validatePluginPackage(root);
+    assert.equal(deferred.pluginId, undefined);
+    assert.match(deferred.warnings.join(' '), /Dynamic definition/);
+  }
+
+  pkg.type = 'commonjs';
+  pkg.hhPlugin = { kind: 'extension', entry: 'plugin.cjs' };
+  pkg.files = ['plugin.cjs'];
+  await save();
+  for (const cjsSource of [
+    `const { defineExtension: ext } = require('@hi-harness/plugin-sdk'); const alias = ext; module.exports = alias(${body});`,
+    `module.exports = require('sdk-alias').defineExtension(${body});`,
+  ]) {
+    await write('plugin.cjs', cjsSource);
+    const verified = await validatePluginPackage(root);
+    assert.equal(verified.pluginId, 'test-clock');
+    assert.deepEqual(verified.warnings, []);
+  }
+  await write(
+    'plugin.cjs',
+    `const sdk = require('@hi-harness/plugin-sdk'); let ext = sdk.defineExtension; if (globalThis) { var shadowed = 1; ext = (x) => x; } module.exports = ext(${invalidBody});`,
+  );
+  const cjsDeferred = await validatePluginPackage(root);
+  assert.equal(cjsDeferred.pluginId, undefined);
+  assert.match(cjsDeferred.warnings.join(' '), /Dynamic definition/);
+});
