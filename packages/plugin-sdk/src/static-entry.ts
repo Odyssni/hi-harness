@@ -122,7 +122,25 @@ export function parseModule(
   return { program, imports, computed };
 }
 
+interface LexicalBinding {
+  readonly scope: Node;
+  declarations: number;
+  mutated: boolean;
+}
+
 const helperNames = new Set(['defineChannel', 'defineExtension']);
+const mutatingObjectMethods = new Set([
+  'assign',
+  'defineProperties',
+  'defineProperty',
+  'setPrototypeOf',
+]);
+const mutatingReflectMethods = new Set([
+  'defineProperty',
+  'deleteProperty',
+  'set',
+  'setPrototypeOf',
+]);
 
 function collectPatternNames(pattern: Node | null | undefined, out: string[]) {
   if (!pattern) return;
@@ -152,8 +170,54 @@ function collectPatternNames(pattern: Node | null | undefined, out: string[]) {
 
 function rootObjectIdentifier(member: Node): string | undefined {
   let target = member;
-  while (target.type === 'MemberExpression') target = target.object;
+  while (target.type === 'MemberExpression' || target.type === 'ChainExpression') {
+    target = target.type === 'MemberExpression' ? target.object : target.expression;
+  }
   return target.type === 'Identifier' ? target.name : undefined;
+}
+
+function isFunctionNode(
+  node: Node,
+): node is Extract<
+  Node,
+  { type: 'FunctionDeclaration' | 'FunctionExpression' | 'ArrowFunctionExpression' }
+> {
+  return (
+    node.type === 'FunctionDeclaration' ||
+    node.type === 'FunctionExpression' ||
+    node.type === 'ArrowFunctionExpression'
+  );
+}
+
+function isLexicalScopeNode(node: Node) {
+  return (
+    node.type === 'Program' ||
+    node.type === 'BlockStatement' ||
+    node.type === 'ForStatement' ||
+    node.type === 'ForInStatement' ||
+    node.type === 'ForOfStatement' ||
+    node.type === 'SwitchStatement' ||
+    node.type === 'StaticBlock'
+  );
+}
+
+function enclosingLexicalScope(parents: readonly Node[], program: Program): Node {
+  for (let i = parents.length - 2; i >= 0; i--) {
+    const candidate = parents[i]!;
+    if (isLexicalScopeNode(candidate)) return candidate;
+  }
+  return program;
+}
+
+function enclosingVarScope(parents: readonly Node[], program: Program): Node {
+  for (let i = parents.length - 2; i >= 0; i--) {
+    const candidate = parents[i]!;
+    if (candidate.type === 'StaticBlock') return candidate;
+    if (isFunctionNode(candidate)) {
+      return candidate.body.type === 'BlockStatement' ? candidate.body : candidate;
+    }
+  }
+  return program;
 }
 
 // Inspect literal definitions only. Never evaluate the module, getters or arbitrary calls.
@@ -166,84 +230,166 @@ export function staticManifest(
   const bindings = new Map<string, Node>();
   const sdkNamespaces = new Set<string>();
   const sdkHelpers = new Set<string>();
-  const declCounts = new Map<string, number>();
-  const mutated = new Set<string>();
+  const scopes = new Map<Node, Map<string, LexicalBinding>>();
+  const mutatedGlobals = new Set<string>();
   let definition: Node | undefined;
   let forwarded = false;
 
-  function recordDecl(identifier: string) {
-    declCounts.set(identifier, (declCounts.get(identifier) ?? 0) + 1);
-  }
-  function markTargetMutation(target: Node | undefined) {
-    if (!target) return;
-    if (target.type === 'Identifier') {
-      if (target.name !== 'module' && target.name !== 'exports') mutated.add(target.name);
-      return;
+  function declareBinding(scope: Node, identifier: string, mutated = false) {
+    let table = scopes.get(scope);
+    if (!table) {
+      table = new Map<string, LexicalBinding>();
+      scopes.set(scope, table);
     }
-    if (target.type === 'MemberExpression') {
-      const owner = rootObjectIdentifier(target);
-      if (owner && owner !== 'module' && owner !== 'exports') mutated.add(owner);
-    }
-  }
-
-  for (const statement of program.body) {
-    if (statement.type === 'ImportDeclaration') {
-      for (const item of statement.specifiers) recordDecl(item.local.name);
-      continue;
-    }
-    const decl =
-      statement.type === 'ExportNamedDeclaration' || statement.type === 'ExportDefaultDeclaration'
-        ? statement.declaration
-        : statement;
-    if (
-      (decl?.type === 'FunctionDeclaration' || decl?.type === 'ClassDeclaration') &&
-      decl.id?.type === 'Identifier'
-    ) {
-      recordDecl(decl.id.name);
-    } else if (decl?.type === 'VariableDeclaration') {
-      for (const { id, init } of decl.declarations) {
-        const names: string[] = [];
-        collectPatternNames(id, names);
-        for (const bound of names) {
-          recordDecl(bound);
-          if (!init) mutated.add(bound);
-        }
-      }
+    const existing = table.get(identifier);
+    if (existing) {
+      existing.declarations += 1;
+      if (mutated) existing.mutated = true;
+    } else {
+      table.set(identifier, { scope, declarations: 1, mutated });
     }
   }
 
-  const mutatingObjectMethods = new Set([
-    'assign',
-    'defineProperties',
-    'defineProperty',
-    'setPrototypeOf',
-  ]);
-  const mutatingReflectMethods = new Set([
-    'defineProperty',
-    'deleteProperty',
-    'set',
-    'setPrototypeOf',
-  ]);
+  function declarePattern(scope: Node, pattern: Node | null | undefined, mutated = false) {
+    const names: string[] = [];
+    collectPatternNames(pattern, names);
+    for (const bound of names) declareBinding(scope, bound, mutated);
+  }
 
   ancestor(program, {
-    AssignmentExpression(node) {
-      if (node.left.type === 'MemberExpression') {
-        markTargetMutation(node.left);
+    ImportDeclaration(node) {
+      for (const item of node.specifiers) declareBinding(program, item.local.name);
+    },
+    VariableDeclaration(node, _, parents) {
+      const parent = parents[parents.length - 2];
+      const inLoopHead =
+        (parent?.type === 'ForInStatement' || parent?.type === 'ForOfStatement') &&
+        parent.left === node;
+      if (node.kind === 'var') {
+        const targetScope = enclosingVarScope(parents, program);
+        const topStatement = parents[1];
+        const hoistedFromNestedBlock =
+          targetScope === program &&
+          !(
+            topStatement === node ||
+            (topStatement?.type === 'ExportNamedDeclaration' && topStatement.declaration === node)
+          );
+        for (const { id, init } of node.declarations) {
+          declarePattern(targetScope, id, hoistedFromNestedBlock || inLoopHead || !init);
+        }
         return;
       }
-      const names: string[] = [];
-      collectPatternNames(node.left, names);
-      for (const target of names) mutated.add(target);
+      const targetScope = enclosingLexicalScope(parents, program);
+      for (const { id, init } of node.declarations) {
+        declarePattern(targetScope, id, inLoopHead || !init);
+      }
     },
-    UpdateExpression(node) {
+    FunctionDeclaration(node, _, parents) {
+      if (node.id?.type === 'Identifier') {
+        const lexicalScope = enclosingLexicalScope(parents, program);
+        declareBinding(lexicalScope, node.id.name);
+        if (program.sourceType === 'script') {
+          const varScope = enclosingVarScope(parents, program);
+          if (varScope !== lexicalScope) declareBinding(varScope, node.id.name, true);
+        }
+      }
+      for (const param of node.params) declarePattern(node, param);
+    },
+    FunctionExpression(node) {
+      if (node.id?.type === 'Identifier') declareBinding(node, node.id.name);
+      for (const param of node.params) declarePattern(node, param);
+    },
+    ArrowFunctionExpression(node) {
+      for (const param of node.params) declarePattern(node, param);
+    },
+    ClassDeclaration(node, _, parents) {
+      if (node.id?.type === 'Identifier') {
+        declareBinding(enclosingLexicalScope(parents, program), node.id.name);
+      }
+    },
+    ClassExpression(node) {
+      if (node.id?.type === 'Identifier') declareBinding(node, node.id.name);
+    },
+    CatchClause(node) {
+      declarePattern(node, node.param, true);
+    },
+  });
+
+  function resolveBinding(
+    identifier: string,
+    parents: readonly Node[],
+  ): LexicalBinding | undefined {
+    for (let i = parents.length - 1; i >= 0; i--) {
+      const found = scopes.get(parents[i]!)?.get(identifier);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  function markNameMutation(identifier: string, parents: readonly Node[]) {
+    const binding = resolveBinding(identifier, parents);
+    if (binding) binding.mutated = true;
+    else mutatedGlobals.add(identifier);
+  }
+
+  function markTargetMutation(target: Node | undefined, parents: readonly Node[]) {
+    if (!target) return;
+    if (target.type === 'Identifier') {
+      markNameMutation(target.name, parents);
+      return;
+    }
+    if (target.type === 'MemberExpression' || target.type === 'ChainExpression') {
+      const owner = rootObjectIdentifier(target);
+      if (owner) markNameMutation(owner, parents);
+    }
+  }
+
+  function markAssignmentTarget(target: Node | null | undefined, parents: readonly Node[]) {
+    if (!target) return;
+    if (
+      target.type === 'Identifier' ||
+      target.type === 'MemberExpression' ||
+      target.type === 'ChainExpression'
+    ) {
+      markTargetMutation(target, parents);
+      return;
+    }
+    if (target.type === 'ObjectPattern') {
+      for (const prop of target.properties) {
+        if (prop.type === 'Property') markAssignmentTarget(prop.value, parents);
+        else if (prop.type === 'RestElement') markAssignmentTarget(prop.argument, parents);
+      }
+      return;
+    }
+    if (target.type === 'ArrayPattern') {
+      for (const element of target.elements) markAssignmentTarget(element, parents);
+      return;
+    }
+    if (target.type === 'RestElement') {
+      markAssignmentTarget(target.argument, parents);
+      return;
+    }
+    if (target.type === 'AssignmentPattern') {
+      markAssignmentTarget(target.left, parents);
+    }
+  }
+
+  ancestor(program, {
+    AssignmentExpression(node, _, parents) {
+      markAssignmentTarget(node.left, parents);
+    },
+    UpdateExpression(node, _, parents) {
       if (node.argument.type === 'Identifier' || node.argument.type === 'MemberExpression')
-        markTargetMutation(node.argument);
+        markTargetMutation(node.argument, parents);
     },
-    UnaryExpression(node) {
-      if (node.operator === 'delete' && node.argument.type === 'MemberExpression')
-        markTargetMutation(node.argument);
+    UnaryExpression(node, _, parents) {
+      if (
+        node.operator === 'delete' &&
+        (node.argument.type === 'MemberExpression' || node.argument.type === 'ChainExpression')
+      )
+        markTargetMutation(node.argument, parents);
     },
-    CallExpression(node) {
+    CallExpression(node, _, parents) {
       if (node.callee.type !== 'MemberExpression' || node.callee.object.type !== 'Identifier')
         return;
       const owner = node.callee.object.name;
@@ -253,48 +399,22 @@ export function staticManifest(
         (owner === 'Object' && mutatingObjectMethods.has(method)) ||
         (owner === 'Reflect' && mutatingReflectMethods.has(method))
       )
-        markTargetMutation(node.arguments[0]);
+        markTargetMutation(node.arguments[0], parents);
     },
-    ForInStatement(node) {
-      if (node.left.type === 'VariableDeclaration') return;
-      const names: string[] = [];
-      collectPatternNames(node.left, names);
-      for (const target of names) mutated.add(target);
+    ForInStatement(node, _, parents) {
+      if (node.left.type !== 'VariableDeclaration') markAssignmentTarget(node.left, parents);
     },
-    ForOfStatement(node) {
-      if (node.left.type === 'VariableDeclaration') return;
-      const names: string[] = [];
-      collectPatternNames(node.left, names);
-      for (const target of names) mutated.add(target);
-    },
-    VariableDeclaration(node, _, parents) {
-      if (node.kind !== 'var') return;
-      const topStatement = parents[1];
-      if (
-        topStatement &&
-        (topStatement === node ||
-          (topStatement.type === 'ExportNamedDeclaration' && topStatement.declaration === node))
-      )
-        return;
-      const insideFunction = parents.some(
-        (parent) =>
-          parent.type === 'FunctionDeclaration' ||
-          parent.type === 'FunctionExpression' ||
-          parent.type === 'ArrowFunctionExpression',
-      );
-      if (!insideFunction) {
-        for (const { id } of node.declarations) {
-          const names: string[] = [];
-          collectPatternNames(id, names);
-          for (const bound of names) mutated.add(bound);
-        }
-      }
+    ForOfStatement(node, _, parents) {
+      if (node.left.type !== 'VariableDeclaration') markAssignmentTarget(node.left, parents);
     },
   });
 
-  const isImmutable = (identifier: string) =>
-    declCounts.get(identifier) === 1 && !mutated.has(identifier);
-  const shadowedRequire = (declCounts.get('require') ?? 0) > 0 || mutated.has('require');
+  const topScope = scopes.get(program);
+  const isImmutable = (identifier: string) => {
+    const binding = topScope?.get(identifier);
+    return binding !== undefined && binding.declarations === 1 && !binding.mutated;
+  };
+  const shadowedRequire = Boolean(topScope?.has('require')) || mutatedGlobals.has('require');
 
   function isPluginSdkSource(source: Node | undefined) {
     if (source?.type !== 'Literal' || typeof source.value !== 'string') return false;

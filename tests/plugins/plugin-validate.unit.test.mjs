@@ -275,6 +275,17 @@ test('static manifest inspection unwraps immutable SDK helper bindings and defer
     .trim()
     .replace(/;$/, '');
 
+  const shadowedFactoryBody = body.replace(
+    'async create(ctx) {',
+    'async create(ctx, defineExtension) { defineExtension = () => {}; let ext = 1; ext = 2; var second = 0; second++; const sdk = {}; sdk.defineExtension = () => {}; Object.assign(sdk, {});',
+  );
+  const localVarFactoryBody = body.replace(
+    'async create(ctx) {',
+    'async create(ctx) { let defineExtension = () => {}; defineExtension = null; var clock = 0; clock = 1; for (let sdk of [{}]) { sdk.defineExtension = null; }',
+  );
+  assert.notEqual(shadowedFactoryBody, body);
+  assert.notEqual(localVarFactoryBody, body);
+
   for (const source of [
     `import * as sdk from '@hi-harness/plugin-sdk'; export default sdk.defineExtension(${body});`,
     `import * as sdk from 'sdk-alias'; export default sdk['defineExtension'](${body});`,
@@ -282,6 +293,8 @@ test('static manifest inspection unwraps immutable SDK helper bindings and defer
     `import { defineExtension } from '@hi-harness/plugin-sdk'; const alias = defineExtension; const second = alias; export default second(${body});`,
     `import * as sdk from '@hi-harness/plugin-sdk'; const ns = sdk; const { defineExtension: ext } = ns; export default ext(${body});`,
     `const { defineExtension: ext } = sdk; export default ext(${body}); import * as sdk from '@hi-harness/plugin-sdk';`,
+    `import { defineExtension } from '@hi-harness/plugin-sdk'; export default defineExtension(${shadowedFactoryBody});`,
+    `import * as sdk from '@hi-harness/plugin-sdk'; const { defineExtension } = sdk; export function helper(defineExtension) { defineExtension = null; } export default defineExtension(${localVarFactoryBody});`,
   ]) {
     await write('index.js', source);
     const verified = await validatePluginPackage(root);
@@ -291,12 +304,26 @@ test('static manifest inspection unwraps immutable SDK helper bindings and defer
     await assert.rejects(validatePluginPackage(root), /permissions do not match/);
   }
 
+  pkg.hhPlugin.export = 'clock';
+  await save();
+  const namedExportSource = `import { defineExtension } from '@hi-harness/plugin-sdk'; export const clock = defineExtension(${localVarFactoryBody});`;
+  await write('index.js', namedExportSource);
+  const verifiedNamed = await validatePluginPackage(root);
+  assert.equal(verifiedNamed.pluginId, 'test-clock');
+  assert.deepEqual(verifiedNamed.warnings, []);
+  await write('index.js', namedExportSource.replace('http:register', 'secrets:manage'));
+  await assert.rejects(validatePluginPackage(root), /permissions do not match/);
+  delete pkg.hhPlugin.export;
+  await save();
+
   const invalidBody =
     "{manifest:{id:'INVALID',kind:'channel',version:'9.9.9',contractVersion:9,implementation:'implemented'},create(){}}";
   for (const dynamicSource of [
     `import { defineExtension } from '@hi-harness/plugin-sdk'; let ext = defineExtension; ext = (x) => x; export default ext(${invalidBody});`,
+    `import { defineExtension } from '@hi-harness/plugin-sdk'; let ext = defineExtension; function tamper() { ext = (x) => x; } tamper(); export default ext(${invalidBody});`,
     `import { defineExtension } from '@hi-harness/plugin-sdk'; let ext = defineExtension; [ext] = [(x) => x]; export default ext(${invalidBody});`,
     `import * as sdk from '@hi-harness/plugin-sdk'; sdk.defineExtension = (x) => x; export default sdk.defineExtension(${invalidBody});`,
+    `import * as sdk from '@hi-harness/plugin-sdk'; [sdk.defineExtension] = [(x) => x]; export default sdk.defineExtension(${invalidBody});`,
     `import * as sdk from '@hi-harness/plugin-sdk'; Object.assign(sdk, { defineExtension: (x) => x }); export default sdk.defineExtension(${invalidBody});`,
     `const [defineExtension] = [(x) => x]; export default defineExtension(${invalidBody});`,
     `import * as sdk from '@hi-harness/plugin-sdk'; const { defineExtension = (x) => x } = sdk; export default defineExtension(${invalidBody});`,
@@ -316,6 +343,7 @@ test('static manifest inspection unwraps immutable SDK helper bindings and defer
   for (const cjsSource of [
     `const { defineExtension: ext } = require('@hi-harness/plugin-sdk'); const alias = ext; module.exports = alias(${body});`,
     `module.exports = require('sdk-alias').defineExtension(${body});`,
+    `const { defineExtension } = require('@hi-harness/plugin-sdk'); module.exports = defineExtension(${shadowedFactoryBody});`,
   ]) {
     await write('plugin.cjs', cjsSource);
     const verified = await validatePluginPackage(root);
